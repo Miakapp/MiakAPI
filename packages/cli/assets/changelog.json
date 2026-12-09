@@ -3,6 +3,15 @@
   "package": "@miakapp/cli",
   "releases": [
     {
+      "version": "4.8.1",
+      "date": "2026-12-09",
+      "home": "The home reconnects to Miakapp by itself when the network drops a request, instead of staying offline until someone restarts it.",
+      "steps": [
+        "Coordinator: bump `miakapi` to 4.6.1 or later, rebuild, and restart it. Every connection step now gives up after 20 s and retries with a growing wait.",
+        "If the coordinator prints logs, show the `connection_failed` records (message and retryInMs): they say why a connection failed and when it tries again."
+      ]
+    },
+    {
       "version": "4.8.0",
       "date": "2026-11-19",
       "home": "The agent looking after the home now has short skills for each job and hears about Miakapp updates, so it can tell you what a new version brings before applying it.",

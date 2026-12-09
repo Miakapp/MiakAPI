@@ -46,7 +46,7 @@ import {
   ListenerSet,
   type Deferred,
 } from './internal/resources.js';
-import { delay, type CoordinatorRuntime, type RuntimeTimer } from './internal/runtime.js';
+import { delay, withDeadline, type CoordinatorRuntime, type RuntimeTimer } from './internal/runtime.js';
 import { RelaySession } from './internal/session.js';
 import { createProductionRuntime } from './internal/socket.js';
 import { StateManager, type StateHost } from './internal/state.js';
@@ -84,6 +84,14 @@ const MAX_RECONNECT_CEILING_MS = 30_000;
  * off instead of racing the relay at full speed.
  */
 const STABLE_SESSION_MS = 30_000;
+/**
+ * Every network step of a connection has a deadline. Without one, a request
+ * the network silently dropped held a coordinator offline for hours: no error,
+ * no retry, until someone restarted it.
+ */
+export const ACCESS_TOKEN_TIMEOUT_MS = 20_000;
+export const RELAY_CONNECT_TIMEOUT_MS = 20_000;
+export const REAUTH_TIMEOUT_MS = 20_000;
 
 function relayInteger(frame: Frame, index: number, label: string): number {
   const value = frame.payload[index];
@@ -385,25 +393,38 @@ class CoordinatorImpl implements
         sessionEnd = connectionEnd;
         this.#sessionEnd = connectionEnd;
         this.#goawayRetryAfterMs = undefined;
-        const session = await RelaySession.connect(
+        const attempt = childAbortController(this.#loopController.signal);
+        const session = await withDeadline(
           this.#runtime,
-          this.#options.name,
-          token.relayUrl,
-          token.token,
-          this.#loopController.signal,
-          {
-            frame: (frame) => this.#handleFrame(frame),
-            closed: () => {
-              const retryAfterMs = this.#goawayRetryAfterMs;
-              connectionEnd.resolve(retryAfterMs === undefined ? {} : { retryAfterMs });
+          RELAY_CONNECT_TIMEOUT_MS,
+          () => unavailable('Relay connection timed out'),
+          RelaySession.connect(
+            this.#runtime,
+            this.#options.name,
+            token.relayUrl,
+            token.token,
+            attempt.controller.signal,
+            {
+              frame: (frame) => this.#handleFrame(frame),
+              closed: () => {
+                const retryAfterMs = this.#goawayRetryAfterMs;
+                connectionEnd.resolve(retryAfterMs === undefined ? {} : { retryAfterMs });
+              },
+              failed: (error) => connectionEnd.resolve({
+                failure: error instanceof CoordinatorError
+                  ? error
+                  : unavailable('Relay connection failed'),
+              }),
             },
-            failed: (error) => connectionEnd.resolve({
-              failure: error instanceof CoordinatorError
-                ? error
-                : unavailable('Relay connection failed'),
-            }),
+          ),
+          {
+            controller: attempt.controller,
+            late: (late) => {
+              late.terminate();
+              late.detach();
+            },
           },
-        );
+        ).finally(attempt.dispose);
         if (this.#loopController.signal.aborted) {
           session.terminate();
           session.detach();
@@ -421,9 +442,15 @@ class CoordinatorImpl implements
         end = await connectionEnd.promise;
       } catch (error) {
         if (this.#loopController.signal.aborted) break;
-        end = sessionEnd?.settled === true
-          ? await sessionEnd.promise
-          : { failure: error instanceof CoordinatorError ? error : unavailable('Connection attempt failed') };
+        const failure = error instanceof CoordinatorError ? error : unavailable('Connection attempt failed');
+        if (sessionEnd?.settled === true) {
+          // A socket that closed while the attempt was still opening is not a
+          // clean end: keep why the attempt failed so it is reported.
+          const settled = await sessionEnd.promise;
+          end = settled.failure === undefined ? { ...settled, failure } : settled;
+        } else {
+          end = { failure };
+        }
       }
       this.#disconnectSession();
       if (this.#loopController.signal.aborted) break;
@@ -441,6 +468,15 @@ class CoordinatorImpl implements
       this.#reconnectAttempt += 1;
       const randomDelay = Math.floor(this.#runtime.random() * (ceiling + 1));
       const reconnectDelay = Math.max(randomDelay, end.retryAfterMs ?? 0);
+      if (end.failure !== undefined) {
+        safeLog(this.#options.logger, {
+          level: 'warn',
+          event: 'connection_failed',
+          message: end.failure.message,
+          retryInMs: reconnectDelay,
+          ...(end.failure.code === undefined ? {} : { code: end.failure.code }),
+        });
+      }
       try {
         await delay(this.#runtime, reconnectDelay, this.#loopController.signal);
       } catch {
@@ -465,9 +501,15 @@ class CoordinatorImpl implements
         relayHost: this.#relayHost,
         signal: child.controller.signal,
       });
-    const promise = Promise.resolve()
-      .then(() => this.#options.accessTokenProvider.getAccessToken(request))
-      .then((value) => validateAccessToken(value, this.#runtime.now()));
+    const promise = withDeadline(
+      this.#runtime,
+      ACCESS_TOKEN_TIMEOUT_MS,
+      () => unavailable('Access-token exchange timed out'),
+      Promise.resolve()
+        .then(() => this.#options.accessTokenProvider.getAccessToken(request))
+        .then((value) => validateAccessToken(value, this.#runtime.now())),
+      { controller: child.controller },
+    );
     const tokenRequest: TokenRequest = {
       controller: child.controller,
       dispose: child.dispose,
@@ -515,7 +557,12 @@ class CoordinatorImpl implements
       const deferred = createDeferred<number>();
       this.#reauthentication = { requestId, deferred };
       await session.send({ opcode: Opcode.Reauth, payload: [requestId, token.token] });
-      const relayExpiry = await deferred.promise;
+      const relayExpiry = await withDeadline(
+        this.#runtime,
+        REAUTH_TIMEOUT_MS,
+        () => unavailable('Relay did not confirm reauthentication in time'),
+        deferred.promise,
+      );
       if (!this.#mayReauthenticate(session)) return;
       this.#scheduleReauthentication(Math.min(token.expiresAtMs, relayExpiry));
     } catch (error) {

@@ -58,3 +58,39 @@ export function delay(runtime: CoordinatorRuntime, delayMs: number, signal: Abor
     signal.addEventListener('abort', abort, { once: true });
   });
 }
+
+/**
+ * Settles with `work`, or rejects with `failure()` once `delayMs` elapse,
+ * aborting `controller` so the work can let go of its sockets. A result that
+ * arrives after the deadline is handed to `late` so it can be released.
+ * A network call that never answers must not hold a coordinator forever.
+ */
+export function withDeadline<T>(
+  runtime: CoordinatorRuntime,
+  delayMs: number,
+  failure: () => Error,
+  work: Promise<T>,
+  options: { controller?: AbortController; late?: (value: T) => void } = {},
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let expired = false;
+    const timer = runtime.setTimer(() => {
+      expired = true;
+      const error = failure();
+      options.controller?.abort(error);
+      reject(error);
+    }, delayMs);
+    work.then((value) => {
+      if (expired) {
+        options.late?.(value);
+        return;
+      }
+      timer.cancel();
+      resolve(value);
+    }, (error: unknown) => {
+      if (expired) return;
+      timer.cancel();
+      reject(error);
+    });
+  });
+}

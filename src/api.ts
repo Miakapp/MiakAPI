@@ -68,6 +68,10 @@ export interface CoordinatorLogRecord {
   event: string;
   status?: CoordinatorStatus;
   code?: number;
+  /** Why a connection attempt failed (`connection_failed`); never holds a secret. */
+  message?: string;
+  /** When the coordinator tries again (`connection_failed`). */
+  retryInMs?: number;
 }
 
 export interface CoordinatorLogger {
