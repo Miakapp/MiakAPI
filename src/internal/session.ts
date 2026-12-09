@@ -120,6 +120,7 @@ export class RelaySession {
       close: (code, reason) => session.#didClose(code, reason),
       error: (error) => session.#didFail(error),
     };
+    let abortWelcome: (() => void) | undefined;
     try {
       session.#socket = await runtime.socketFactory.connect(relayUrl, handlers, signal);
       session.#connectedAtMs = runtime.now();
@@ -127,12 +128,19 @@ export class RelaySession {
         opcode: Opcode.Hello,
         payload: [1, 0, 0, 2, token, [name]],
       }));
+      // A relay that accepts the socket but never says WELCOME must not hold
+      // the coordinator: the caller's deadline aborts the signal.
+      abortWelcome = () => session.#welcome.reject(signal.reason);
+      if (signal.aborted) abortWelcome();
+      else signal.addEventListener('abort', abortWelcome, { once: true });
       await session.#welcome.promise;
       return session;
     } catch (error) {
       session.terminate();
       session.detach();
       throw error;
+    } finally {
+      if (abortWelcome !== undefined) signal.removeEventListener('abort', abortWelcome);
     }
   }
 
